@@ -17,7 +17,12 @@ Usage:
     python tableau_parser.py <path_to_twb_or_twbx> [--output inventory.json]
 """
 
-import xml.etree.ElementTree as ET
+try:
+    import defusedxml.ElementTree as ET
+    _DEFUSED_XML = True
+except ImportError:
+    import xml.etree.ElementTree as ET
+    _DEFUSED_XML = False
 import json
 import zipfile
 import sys
@@ -26,6 +31,10 @@ import re
 from pathlib import Path
 from dataclasses import dataclass, field, asdict
 from typing import Optional
+
+# Upper bound for workbook XML size (50 MB) to mitigate Zip Bombs / memory exhaustion
+MAX_XML_BYTES = 50 * 1024 * 1024
+_FORBIDDEN_XML_DECL = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 
 
 # ─────────────────────────────────────────────
@@ -282,25 +291,40 @@ class TableauParser:
         self._generate_recommendations()
         return self.inventory
 
+    def _parse_xml_bytes(self, raw_bytes: bytes):
+        """Parse XML bytes safely, rejecting oversized files and DTD/ENTITY declarations."""
+        if len(raw_bytes) > MAX_XML_BYTES:
+            raise ValueError(f"Workbook XML exceeds maximum safe size ({MAX_XML_BYTES} bytes)")
+        if not _DEFUSED_XML and _FORBIDDEN_XML_DECL.search(raw_bytes):
+            raise ValueError("Refusing to parse XML containing DOCTYPE or ENTITY declarations")
+        self.root = ET.fromstring(raw_bytes)
+        self.tree = ET.ElementTree(self.root)
+
     def _load_xml(self):
-        """Load XML from .twb or extract from .twbx."""
+        """Load XML from .twb or extract safely from .twbx."""
         path = Path(self.filepath)
 
         if path.suffix.lower() == '.twbx':
             with zipfile.ZipFile(self.filepath, 'r') as z:
-                twb_files = [f for f in z.namelist() if f.endswith('.twb')]
-                if not twb_files:
+                twb_infos = [info for info in z.infolist() if info.filename.endswith('.twb')]
+                if not twb_infos:
                     raise ValueError("No .twb file found inside .twbx archive")
-                with z.open(twb_files[0]) as f:
-                    self.tree = ET.parse(f)
-                    self.root = self.tree.getroot()
+                target_info = twb_infos[0]
+                if target_info.file_size > MAX_XML_BYTES:
+                    raise ValueError(
+                        f"Archive entry {target_info.filename!r} exceeds maximum safe size ({MAX_XML_BYTES} bytes)"
+                    )
+                with z.open(target_info) as f:
+                    raw_bytes = f.read(MAX_XML_BYTES + 1)
+                    self._parse_xml_bytes(raw_bytes)
                     self.inventory.migration_notes.append(
-                        f"Extracted {twb_files[0]} from .twbx archive. "
+                        f"Extracted {target_info.filename} from .twbx archive. "
                         "Check for .hyper extract files that may contain transformed data."
                     )
         elif path.suffix.lower() == '.twb':
-            self.tree = ET.parse(self.filepath)
-            self.root = self.tree.getroot()
+            if path.stat().st_size > MAX_XML_BYTES:
+                raise ValueError(f"Workbook file exceeds maximum safe size ({MAX_XML_BYTES} bytes)")
+            self._parse_xml_bytes(path.read_bytes())
         else:
             raise ValueError(f"Unsupported file type: {path.suffix}")
 
